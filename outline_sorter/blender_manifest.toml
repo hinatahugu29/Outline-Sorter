@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "outline_sorter"
-version = "0.3.0"
+version = "0.4.0"
 name = "Outline Sorter"
 tagline = "2-stage Outliner sorting by type, name, visibility or vertices"
 maintainer = "Custom"

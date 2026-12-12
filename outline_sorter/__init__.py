@@ -4,7 +4,7 @@ from collections import defaultdict
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
-from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
+from bpy.types import AddonPreferences, Menu, Operator, Panel, PropertyGroup
 
 
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
@@ -392,7 +392,24 @@ class OutlineSorterPreferences(AddonPreferences):
     )
 
     def draw(self, context):
-        self.layout.prop(self, "auto_resort")
+        draw_preferences(self.layout, self, context)
+
+
+def draw_preferences(layout, prefs, context):
+    layout.prop(prefs, "auto_resort")
+
+    layout.separator()
+    layout.label(text="ショートカット（アウトライナー上で有効）")
+    kc = context.window_manager.keyconfigs.user
+    km, kmi = find_user_pie_keymap_item(kc)
+    if kmi is None:
+        layout.label(text="キーマップが見つかりません", icon="ERROR")
+        return
+    import rna_keymap_ui
+
+    col = layout.column()
+    col.context_pointer_set("keymap", km)
+    rna_keymap_ui.draw_kmi([], kc, km, kmi, col, 0)
 
 
 class OutlineSorterSettings(PropertyGroup):
@@ -665,6 +682,69 @@ class OUTLINER_PT_outline_sorter_popover(Panel):
         )
         op_none.method = "NONE"
 
+        _km, kmi = find_user_pie_keymap_item(context.window_manager.keyconfigs.user)
+        if kmi is not None and kmi.active:
+            layout.separator()
+            layout.label(text=f"{kmi.to_string()}: パイメニュー（アウトライナー上）", icon="KEYINGSET")
+
+
+class OUTLINER_MT_outline_sorter_pie(Menu):
+    bl_idname = "OUTLINER_MT_outline_sorter_pie"
+    bl_label = "Outline Sorter"
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+        space = context.space_data
+        if not space or space.type != "OUTLINER" or space.display_mode not in {"VIEW_LAYER", "SCENES"}:
+            # Keep the pie readable: one message instead of 8 dead buttons.
+            pie.label(text="「ビューレイヤー」「シーン」表示でのみ使えます", icon="INFO")
+            return
+
+        settings = context.scene.outline_sorter
+        is_custom = space.sort_method == "CUSTOM"
+
+        def criterion(ident):
+            label, _desc, icon = SORT_CRITERIA_MAP[ident]
+            is_primary = is_custom and settings.primary_mode == ident
+            is_secondary = is_custom and settings.secondary_mode == ident
+            suffix = "  [1]" if is_primary else ("  [2]" if is_secondary else "")
+            op = pie.operator(
+                OUTLINER_OT_outline_sorter_click.bl_idname,
+                text=label + suffix,
+                icon=icon,
+                depress=is_primary or is_secondary,
+            )
+            op.mode = ident
+
+        # Pie order: W, E, S, N, NW, NE, SW, SE.
+        criterion("TYPE")         # W
+        criterion("NAME")         # E
+        criterion("VERTICES")     # S
+        criterion("VISIBILITY")   # N
+
+        op = pie.operator(        # NW
+            OUTLINER_OT_outline_sorter_toggle_reverse.bl_idname,
+            text="1: 親 " + ("降順" if settings.primary_reverse else "昇順"),
+            icon="SORT_DESC" if settings.primary_reverse else "SORT_ASC",
+        )
+        op.target = "PRIMARY"
+        pie.operator(             # NE
+            OUTLINER_OT_outline_sorter_reapply.bl_idname,
+            text="再適用",
+            icon="FILE_REFRESH",
+        )
+        pie.operator(             # SW
+            OUTLINER_OT_outline_sorter_clear.bl_idname,
+            text="クリア（標準順へ）",
+            icon="X",
+        )
+        op = pie.operator(        # SE
+            OUTLINER_OT_outline_sorter_native_mode.bl_idname,
+            text="ソートなし（データ順）",
+            icon="LOOP_BACK",
+        )
+        op.method = "NONE"
+
 
 def draw_outliner_header_sorter(self, context):
     space = context.space_data
@@ -726,7 +806,57 @@ _CLASSES = (
     OUTLINER_OT_outline_sorter_clear,
     OUTLINER_OT_outline_sorter_native_mode,
     OUTLINER_PT_outline_sorter_popover,
+    OUTLINER_MT_outline_sorter_pie,
 )
+
+
+# ---------------------------------------------------------------------------
+# Keymap
+# ---------------------------------------------------------------------------
+
+_addon_keymaps = []
+
+
+def _is_pie_kmi(kmi) -> bool:
+    return (
+        kmi.idname == "wm.call_menu_pie"
+        and getattr(kmi.properties, "name", "") == OUTLINER_MT_outline_sorter_pie.bl_idname
+    )
+
+
+def find_user_pie_keymap_item(kc):
+    """(keymap, item) of the pie shortcut.
+
+    Prefer the user keyconfig so edits are saved; right after the add-on is
+    enabled the user keyconfig is not refreshed yet, so fall back to ours.
+    """
+    km = kc.keymaps.get("Outliner")
+    if km is not None:
+        for kmi in km.keymap_items:
+            if _is_pie_kmi(kmi):
+                return km, kmi
+    for km, kmi in _addon_keymaps:
+        return km, kmi
+    return None, None
+
+
+def _register_keymap():
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is None:  # Background mode.
+        return
+    km = kc.keymaps.new(name="Outliner", space_type="OUTLINER")
+    kmi = km.keymap_items.new("wm.call_menu_pie", type="S", value="PRESS", shift=True)
+    kmi.properties.name = OUTLINER_MT_outline_sorter_pie.bl_idname
+    _addon_keymaps.append((km, kmi))
+
+
+def _unregister_keymap():
+    for km, kmi in _addon_keymaps:
+        try:
+            km.keymap_items.remove(kmi)
+        except (ReferenceError, RuntimeError):
+            pass
+    _addon_keymaps.clear()
 
 
 def register():
@@ -737,10 +867,12 @@ def register():
     bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
     bpy.app.handlers.load_post.append(_on_load_post)
     _subscribe_msgbus()
+    _register_keymap()
 
 
 def unregister():
     global _auto_resort_pending
+    _unregister_keymap()
     bpy.msgbus.clear_by_owner(_msgbus_owner)
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)

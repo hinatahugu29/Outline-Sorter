@@ -24,6 +24,20 @@ Blender 5.3+ のアウトライナーヘッダーに並べ替えボタンを追�
 - ON/OFF は `▼` メニュー、または **プリファレンス > アドオン > Outline Sorter** の「自動で並べ替え直す」で切り替えられます
 - OFF の場合はヘッダーに **再適用ボタン（🔄）** が表示され、ワンクリックで並べ直せます（`▼` メニューからはいつでも実行できます）
 
+### パイメニュー（v0.4.0〜）
+
+マウスをアウトライナー上に置いて **`Shift + S`** を押すと、ソート用のパイメニューが開きます。
+
+| 位置 | 内容 |
+|---|---|
+| 左 / 右 / 上 / 下 | 種類 / 名前 / 表示 / 頂点数（ボタンと同じく 1回目=親、2回目=子、もう一度で解除） |
+| 左上 | 親ソートの昇順 / 降順切り替え |
+| 右上 | 並べ替えを再適用 |
+| 左下 | クリア（標準順へ） |
+| 右下 | ソートなし（データ順） |
+
+キーは **プリファレンス > アドオン > Outline Sorter** から変更できます（`View Layer` / `Scenes` 表示以外ではメニューに案内だけが出ます）。
+
 ### ソート基準の補足
 
 - **頂点数**：メッシュ以外のオブジェクトは、昇順・降順どちらでも常に末尾に並びます
@@ -37,7 +51,7 @@ Outline-Sorter/
 │   ├── blender_manifest.toml   # Extension マニフェスト
 │   └── __init__.py             # アドオン本体
 ├── dist/
-│   └── outline_sorter-0.3.0.zip  # インストール用 ZIP
+│   └── outline_sorter-0.4.0.zip  # インストール用 ZIP
 └── README.md
 ```
 
@@ -58,7 +72,7 @@ Outline-Sorter/
 `outline_sorter/blender_manifest.toml` の `version` を更新します。
 
 ```toml
-version = "0.3.1"
+version = "0.4.1"
 ```
 
 ### 2. ビルド＆検証コマンド（PowerShell）
@@ -73,7 +87,7 @@ $BLENDER = "C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe"
 & $BLENDER --command extension build --source-dir outline_sorter --output-dir dist --verbose
 
 # 生成された ZIP の検証（ファイル名はバージョンに合わせて変更）
-& $BLENDER --command extension validate dist\outline_sorter-0.3.0.zip
+& $BLENDER --command extension validate dist\outline_sorter-0.4.0.zip
 ```
 
 > `blender` に PATH が通っている場合は `& $BLENDER` の部分を `blender` に置き換えて実行できます。
