@@ -2,8 +2,9 @@ import re
 from collections import defaultdict
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
 
 
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
@@ -33,7 +34,7 @@ SORT_CRITERIA = (
     ("TYPE", "種類", "オブジェクト種類で並べ替え", "SORTBYEXT"),
     ("NAME", "名前", "名前（自然順）で並べ替え", "SORTALPHA"),
     ("VISIBILITY", "表示", "表示中のオブジェクトを上に並べ替え", "HIDE_OFF"),
-    ("VERTICES", "頂点数", "メッシュの頂点数が多い順に並べ替え", "SORTSIZE"),
+    ("VERTICES", "頂点数", "メッシュの頂点数が多い順に並べ替え（メッシュ以外は常に末尾）", "SORTSIZE"),
 )
 
 SORT_CRITERIA_MAP = {ident: (label, desc, icon) for ident, label, desc, icon in SORT_CRITERIA}
@@ -50,51 +51,101 @@ def natural_key(text: str):
     return tuple(int(p) if p.isdigit() else p for p in parts)
 
 
-def _object_vertex_count(obj: bpy.types.Object) -> int:
+# ---------------------------------------------------------------------------
+# Sort keys
+# ---------------------------------------------------------------------------
+
+def _object_vertex_count(obj: bpy.types.Object):
+    """Vertex count for mesh objects, None for everything else."""
     if obj.type == "MESH" and obj.data is not None:
         return len(obj.data.vertices)
-    return -1
+    return None
 
 
-def _object_is_hidden(obj: bpy.types.Object) -> bool:
-    return bool(obj.hide_viewport or obj.hide_get())
+def _object_is_hidden(obj: bpy.types.Object, view_layer) -> bool:
+    if obj.hide_viewport:
+        return True
+    if view_layer is None:
+        return False
+    try:
+        return bool(obj.hide_get(view_layer=view_layer))
+    except (RuntimeError, TypeError):
+        # Object not present in this view layer.
+        return False
 
 
-def _single_criterion_key(obj: bpy.types.Object, mode: str):
-    """Return a comparable key for a single sort criterion (without fallback tie-breaker)."""
+def _object_criterion_key(obj: bpy.types.Object, mode: str, view_layer):
+    """Comparable key for one criterion, or None when the criterion does not apply.
+
+    Items whose key is None always go after the others, whether the stage is
+    ascending or descending (e.g. non-mesh objects when sorting by vertex count).
+    """
     if mode == "TYPE":
         return (_OBJECT_TYPE_ORDER.get(obj.type, 99), obj.type)
     if mode == "VISIBILITY":
-        return 1 if _object_is_hidden(obj) else 0
+        return 1 if _object_is_hidden(obj, view_layer) else 0
     if mode == "VERTICES":
-        return -_object_vertex_count(obj)
-    # Default: NAME
-    return natural_key(obj.name)
+        count = _object_vertex_count(obj)
+        return None if count is None else -count
+    if mode == "NAME":
+        return natural_key(obj.name)
+    return None
 
 
-def sort_object_pairs(pairs, primary: str, secondary: str, primary_rev: bool, secondary_rev: bool):
-    """Multi-stage stable sort: secondary (with tie-break) first, then primary."""
-    result = list(pairs)
+def _collection_vertex_count(col: bpy.types.Collection) -> int:
+    return sum(
+        len(obj.data.vertices)
+        for obj in col.all_objects
+        if obj.type == "MESH" and obj.data is not None
+    )
 
-    # Final deterministic tie-breaker by natural name.
-    result.sort(key=lambda item: natural_key(item[0].name))
 
-    # Stage 2: child sort (applied before parent sort because Python's sort is stable).
-    if secondary and secondary in SORT_CRITERIA_MAP:
-        result.sort(
-            key=lambda item: _single_criterion_key(item[0], secondary),
-            reverse=secondary_rev,
-        )
+def _collection_criterion_key(col: bpy.types.Collection, mode: str, layer_map):
+    """Same as _object_criterion_key, for child collections.
 
-    # Stage 1: parent sort.
-    if primary and primary in SORT_CRITERIA_MAP:
-        result.sort(
-            key=lambda item: _single_criterion_key(item[0], primary),
-            reverse=primary_rev,
-        )
+    TYPE has no meaning for collections: it returns None, so that stage
+    leaves the order untouched.
+    """
+    if mode == "NAME":
+        return natural_key(col.name)
+    if mode == "VISIBILITY":
+        lc = layer_map.get(col.as_pointer())
+        hidden = col.hide_viewport or (lc is not None and (lc.exclude or lc.hide_viewport))
+        return 1 if hidden else 0
+    if mode == "VERTICES":
+        return -_collection_vertex_count(col)
+    return None
 
+
+def _stable_sort(items, key_of, reverse: bool):
+    """Stable sort; items whose key is None keep their order and go last."""
+    keyed = []
+    rest = []
+    for item in items:
+        key = key_of(item)
+        if key is None:
+            rest.append(item)
+        else:
+            keyed.append((key, item))
+    keyed.sort(key=lambda pair: pair[0], reverse=reverse)
+    return [item for _key, item in keyed] + rest
+
+
+def multi_stage_sort(items, name_of, key_of, stages):
+    """Sort items by stages [(mode, reverse), ...] listed parent first.
+
+    Natural name order is the final tie-breaker. Python's sort is stable,
+    so the child stage is applied before the parent stage.
+    """
+    result = sorted(items, key=lambda item: natural_key(name_of(item)))
+    for mode, reverse in reversed(stages):
+        result = _stable_sort(result, lambda item, m=mode: key_of(item, m), reverse)
     return result
 
+
+# ---------------------------------------------------------------------------
+# Applying the sort
+# ---------------------------------------------------------------------------
 
 def iter_scene_collections(root_collection: bpy.types.Collection):
     """Yield every unique collection reachable from root_collection."""
@@ -110,15 +161,65 @@ def iter_scene_collections(root_collection: bpy.types.Collection):
         stack.extend(col.children)
 
 
-def apply_custom_sort(scene: bpy.types.Scene):
-    """Write sort_index / parented_sort_index on all editable collections in the scene."""
-    settings = scene.outline_sorter
-    primary = settings.primary_mode
-    secondary = settings.secondary_mode
-    primary_rev = settings.primary_reverse
-    secondary_rev = settings.secondary_reverse
-    sort_collections = settings.sort_collections
+def _layer_collection_map(view_layer):
+    result = {}
+    if view_layer is None:
+        return result
+    stack = [view_layer.layer_collection]
+    while stack:
+        lc = stack.pop()
+        result[lc.collection.as_pointer()] = lc
+        stack.extend(lc.children)
+    return result
 
+
+def scene_view_layer(scene: bpy.types.Scene):
+    """The view layer the user is looking at for this scene."""
+    context = bpy.context
+    if getattr(context, "scene", None) == scene and getattr(context, "view_layer", None):
+        return context.view_layer
+    wm = getattr(context, "window_manager", None)
+    if wm is not None:
+        for window in wm.windows:
+            if window.scene == scene:
+                return window.view_layer
+    return scene.view_layers[0] if scene.view_layers else None
+
+
+def _active_stages(settings):
+    stages = []
+    if settings.primary_mode in SORT_CRITERIA_MAP:
+        stages.append((settings.primary_mode, settings.primary_reverse))
+        if (
+            settings.secondary_mode in SORT_CRITERIA_MAP
+            and settings.secondary_mode != settings.primary_mode
+        ):
+            stages.append((settings.secondary_mode, settings.secondary_reverse))
+    return stages
+
+
+def _set_index(item, attr: str, value: int) -> int:
+    """Write only when the value changes (avoids needless updates). Returns 1 if written."""
+    if getattr(item, attr) != value:
+        setattr(item, attr, value)
+        return 1
+    return 0
+
+
+def apply_custom_sort(scene: bpy.types.Scene, view_layer=None) -> int:
+    """Write sort_index / parented_sort_index on all editable collections in the scene.
+
+    Returns the number of indices that actually changed.
+    """
+    settings = scene.outline_sorter
+    stages = _active_stages(settings)
+    if not stages:
+        return 0
+    if view_layer is None:
+        view_layer = scene_view_layer(scene)
+    layer_map = _layer_collection_map(view_layer) if settings.sort_collections else {}
+
+    changed = 0
     for col in iter_scene_collections(scene.collection):
         # Skip non-overridden linked collections (read-only).
         if col.library is not None and col.override_library is None:
@@ -127,37 +228,40 @@ def apply_custom_sort(scene: bpy.types.Scene):
         # 1. Sort objects in this collection.
         pairs = list(zip(col.objects, col.collection_objects))
         if pairs:
-            pairs_sorted = sort_object_pairs(
+            pairs_sorted = multi_stage_sort(
                 pairs,
-                primary=primary,
-                secondary=secondary,
-                primary_rev=primary_rev,
-                secondary_rev=secondary_rev,
+                name_of=lambda item: item[0].name,
+                key_of=lambda item, mode: _object_criterion_key(item[0], mode, view_layer),
+                stages=stages,
             )
             for idx, (_obj, col_obj) in enumerate(pairs_sorted):
-                col_obj.sort_index = idx
+                changed += _set_index(col_obj, "sort_index", idx)
 
             # Assign contiguous parented_sort_index per parent group.
             by_parent = defaultdict(list)
             for obj, col_obj in pairs_sorted:
-                parent_ptr = obj.parent.as_pointer() if obj.parent else 0
-                if parent_ptr:
-                    by_parent[parent_ptr].append(col_obj)
+                if obj.parent is not None:
+                    by_parent[obj.parent.as_pointer()].append(col_obj)
             for sibling_list in by_parent.values():
                 for idx, col_obj in enumerate(sibling_list):
-                    col_obj.parented_sort_index = idx
+                    changed += _set_index(col_obj, "parented_sort_index", idx)
 
-        # 2. Sort child collections in this collection (optional).
-        if sort_collections:
+        # 2. Sort child collections with the same criteria (optional).
+        #    A criterion that does not apply to collections (TYPE) is skipped,
+        #    leaving natural name order as the fallback.
+        if settings.sort_collections:
             child_pairs = list(zip(col.children, col.collection_children))
             if child_pairs:
-                child_pairs_sorted = sorted(
+                child_sorted = multi_stage_sort(
                     child_pairs,
-                    key=lambda item: natural_key(item[0].name),
-                    reverse=primary_rev,
+                    name_of=lambda item: item[0].name,
+                    key_of=lambda item, mode: _collection_criterion_key(item[0], mode, layer_map),
+                    stages=stages,
                 )
-                for idx, (_child_col, col_child) in enumerate(child_pairs_sorted):
-                    col_child.sort_index = idx
+                for idx, (_child, col_child) in enumerate(child_sorted):
+                    changed += _set_index(col_child, "sort_index", idx)
+
+    return changed
 
 
 def _set_outliner_sort_method(context, method: str):
@@ -175,6 +279,120 @@ def _set_outliner_sort_method(context, method: str):
                     if sp.type == "OUTLINER":
                         sp.sort_method = method
                 area.tag_redraw()
+
+
+# ---------------------------------------------------------------------------
+# Automatic re-sort
+# ---------------------------------------------------------------------------
+
+_AUTO_RESORT_DELAY = 0.3  # seconds; throttles re-sorting during rapid edits
+_auto_resort_pending = False
+_msgbus_owner = object()
+
+
+def get_prefs():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon is not None else None
+
+
+def _auto_resort_enabled() -> bool:
+    prefs = get_prefs()
+    return prefs is None or prefs.auto_resort
+
+
+def _custom_sort_scenes():
+    """(scene, view_layer, outliner areas) for every window whose Outliner uses custom sort."""
+    found = {}
+    wm = bpy.context.window_manager
+    if wm is None:
+        return []
+    for window in wm.windows:
+        scene = window.scene
+        if not scene.outline_sorter.primary_mode:
+            continue
+        for area in window.screen.areas:
+            if area.type != "OUTLINER":
+                continue
+            space = area.spaces.active
+            if space.sort_method == "CUSTOM" and space.display_mode in {"VIEW_LAYER", "SCENES"}:
+                key = (scene.as_pointer(), window.view_layer.as_pointer())
+                found.setdefault(key, (scene, window.view_layer, []))[2].append(area)
+    return list(found.values())
+
+
+def auto_resort_tick():
+    """Timer callback: re-apply the custom sort where something changed."""
+    global _auto_resort_pending
+    _auto_resort_pending = False
+    if not _auto_resort_enabled():
+        return None
+    for scene, view_layer, areas in _custom_sort_scenes():
+        if apply_custom_sort(scene, view_layer):
+            for area in areas:
+                area.tag_redraw()
+    return None
+
+
+def schedule_auto_resort(*_args):
+    global _auto_resort_pending
+    if _auto_resort_pending or not _auto_resort_enabled():
+        return
+    _auto_resort_pending = True
+    bpy.app.timers.register(auto_resort_tick, first_interval=_AUTO_RESORT_DELAY)
+
+
+@persistent
+def _on_depsgraph_update(_scene, _depsgraph):
+    # Our own index writes trigger this too, but the next tick finds nothing
+    # left to change and stops, so there is no feedback loop.
+    schedule_auto_resort()
+
+
+def _subscribe_msgbus():
+    bpy.msgbus.clear_by_owner(_msgbus_owner)
+    # Renames and visibility toggles do not always reach the depsgraph handler.
+    for key in (
+        (bpy.types.Object, "name"),
+        (bpy.types.Object, "hide_viewport"),
+        (bpy.types.Collection, "name"),
+        (bpy.types.Collection, "hide_viewport"),
+        (bpy.types.LayerCollection, "exclude"),
+        (bpy.types.LayerCollection, "hide_viewport"),
+    ):
+        bpy.msgbus.subscribe_rna(
+            key=key,
+            owner=_msgbus_owner,
+            args=(),
+            notify=schedule_auto_resort,
+        )
+
+
+@persistent
+def _on_load_post(*_args):
+    global _auto_resort_pending
+    _auto_resort_pending = False
+    # Message bus subscriptions are cleared when a file is loaded.
+    _subscribe_msgbus()
+
+
+# ---------------------------------------------------------------------------
+# Settings / preferences
+# ---------------------------------------------------------------------------
+
+class OutlineSorterPreferences(AddonPreferences):
+    bl_idname = __package__
+
+    auto_resort: BoolProperty(
+        name="自動で並べ替え直す",
+        description=(
+            "オブジェクトの追加・名前変更・表示切替などを検知して、"
+            "現在のソート設定で自動的に並べ替え直します"
+        ),
+        default=True,
+    )
+
+    def draw(self, context):
+        self.layout.prop(self, "auto_resort")
 
 
 class OutlineSorterSettings(PropertyGroup):
@@ -198,10 +416,18 @@ class OutlineSorterSettings(PropertyGroup):
     )
     sort_collections: BoolProperty(
         name="コレクションも並べ替え",
-        description="サブコレクション同士も名前順で並べ替えます",
+        description=(
+            "サブコレクション同士も同じ基準（名前・表示・頂点数）で並べ替えます。"
+            "「種類」はコレクションには適用されず、名前順になります"
+        ),
         default=True,
+        update=lambda self, context: schedule_auto_resort(),
     )
 
+
+# ---------------------------------------------------------------------------
+# Operators
+# ---------------------------------------------------------------------------
 
 class OUTLINER_OT_outline_sorter_click(Operator):
     bl_idname = "outliner.outline_sorter_click"
@@ -250,7 +476,7 @@ class OUTLINER_OT_outline_sorter_click(Operator):
             _set_outliner_sort_method(context, "ALPHA")
             return {"FINISHED"}
 
-        apply_custom_sort(context.scene)
+        apply_custom_sort(context.scene, context.view_layer)
         _set_outliner_sort_method(context, "CUSTOM")
         return {"FINISHED"}
 
@@ -278,8 +504,25 @@ class OUTLINER_OT_outline_sorter_toggle_reverse(Operator):
             settings.primary_reverse = not settings.primary_reverse
 
         if settings.primary_mode:
-            apply_custom_sort(context.scene)
+            apply_custom_sort(context.scene, context.view_layer)
             _set_outliner_sort_method(context, "CUSTOM")
+        return {"FINISHED"}
+
+
+class OUTLINER_OT_outline_sorter_reapply(Operator):
+    bl_idname = "outliner.outline_sorter_reapply"
+    bl_label = "並べ替えを再適用"
+    bl_description = "現在のソート設定のまま、もう一度並べ替えます（追加・変更したオブジェクトを反映）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        return scene is not None and bool(scene.outline_sorter.primary_mode)
+
+    def execute(self, context):
+        apply_custom_sort(context.scene, context.view_layer)
+        _set_outliner_sort_method(context, "CUSTOM")
         return {"FINISHED"}
 
 
@@ -318,6 +561,10 @@ class OUTLINER_OT_outline_sorter_native_mode(Operator):
         _set_outliner_sort_method(context, self.method)
         return {"FINISHED"}
 
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
 
 class OUTLINER_PT_outline_sorter_popover(Panel):
     bl_space_type = "OUTLINER"
@@ -394,9 +641,17 @@ class OUTLINER_PT_outline_sorter_popover(Panel):
         op_s.target = "SECONDARY"
 
         col.prop(settings, "sort_collections")
+        prefs = get_prefs()
+        if prefs is not None:
+            col.prop(prefs, "auto_resort")
 
         layout.separator()
         col = layout.column(align=True)
+        col.operator(
+            OUTLINER_OT_outline_sorter_reapply.bl_idname,
+            text="並べ替えを再適用",
+            icon="FILE_REFRESH",
+        )
         col.operator(
             OUTLINER_OT_outline_sorter_clear.bl_idname,
             text="選択をクリア（標準順へ）",
@@ -448,6 +703,14 @@ def draw_outliner_header_sorter(self, context):
     )
     op_rev.target = "PRIMARY"
 
+    # With auto re-sort off, keep a one-click refresh in the header.
+    if not _auto_resort_enabled():
+        row.operator(
+            OUTLINER_OT_outline_sorter_reapply.bl_idname,
+            text="",
+            icon="FILE_REFRESH",
+        )
+
     row.popover(
         panel="OUTLINER_PT_outline_sorter_popover",
         text="",
@@ -455,9 +718,11 @@ def draw_outliner_header_sorter(self, context):
 
 
 _CLASSES = (
+    OutlineSorterPreferences,
     OutlineSorterSettings,
     OUTLINER_OT_outline_sorter_click,
     OUTLINER_OT_outline_sorter_toggle_reverse,
+    OUTLINER_OT_outline_sorter_reapply,
     OUTLINER_OT_outline_sorter_clear,
     OUTLINER_OT_outline_sorter_native_mode,
     OUTLINER_PT_outline_sorter_popover,
@@ -469,9 +734,22 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.outline_sorter = PointerProperty(type=OutlineSorterSettings)
     bpy.types.OUTLINER_HT_header.prepend(draw_outliner_header_sorter)
+    bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    bpy.app.handlers.load_post.append(_on_load_post)
+    _subscribe_msgbus()
 
 
 def unregister():
+    global _auto_resort_pending
+    bpy.msgbus.clear_by_owner(_msgbus_owner)
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
+    if bpy.app.timers.is_registered(auto_resort_tick):
+        bpy.app.timers.unregister(auto_resort_tick)
+    _auto_resort_pending = False
+
     bpy.types.OUTLINER_HT_header.remove(draw_outliner_header_sorter)
     if hasattr(bpy.types.Scene, "outline_sorter"):
         del bpy.types.Scene.outline_sorter

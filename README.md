@@ -15,7 +15,19 @@ Blender 5.3+ のアウトライナーヘッダーに並べ替えボタンを追�
 - **2回目に押したボタン**：子ソート（**`2`・赤系ハイライト**）
   - 例：`種類` → `名前` の順に押すと「オブジェクト種類ごと → 同種類内は名前順」でソートされます
 - **選択中のボタンをもう一度押す**：解除（親を外すと子が親に昇格、すべて外すと標準アルファベット順に戻ります）
-- **`▼` メニュー**：現在のソート構成の確認、親・子それぞれの昇順／降順切り替え、コレクション並べ替え ON/OFF、選択クリア、`ソートなし（データ順）` への切替
+- **`▼` メニュー**：現在のソート構成の確認、親・子それぞれの昇順／降順切り替え、コレクション並べ替え ON/OFF、自動並べ替え ON/OFF、並べ替えの再適用、選択クリア、`ソートなし（データ順）` への切替
+
+### 自動並べ替え（v0.3.0〜）
+
+ソートを有効にしている間は、オブジェクトの追加・削除・名前変更・表示切替・メッシュ編集を検知して、現在の設定で自動的に並べ替え直します。
+
+- ON/OFF は `▼` メニュー、または **プリファレンス > アドオン > Outline Sorter** の「自動で並べ替え直す」で切り替えられます
+- OFF の場合はヘッダーに **再適用ボタン（🔄）** が表示され、ワンクリックで並べ直せます（`▼` メニューからはいつでも実行できます）
+
+### ソート基準の補足
+
+- **頂点数**：メッシュ以外のオブジェクトは、昇順・降順どちらでも常に末尾に並びます
+- **コレクションの並べ替え**：サブコレクションもオブジェクトと同じ基準で並べ替えます（名前＝名前順、表示＝表示中を上、頂点数＝含まれるメッシュの合計頂点数）。「種類」はコレクションには適用されず、名前順（昇順）になります
 
 ## ファイル構成
 
@@ -25,7 +37,7 @@ Outline-Sorter/
 │   ├── blender_manifest.toml   # Extension マニフェスト
 │   └── __init__.py             # アドオン本体
 ├── dist/
-│   └── outline_sorter-0.2.1.zip  # インストール用 ZIP
+│   └── outline_sorter-0.3.0.zip  # インストール用 ZIP
 └── README.md
 ```
 
@@ -46,7 +58,7 @@ Outline-Sorter/
 `outline_sorter/blender_manifest.toml` の `version` を更新します。
 
 ```toml
-version = "0.2.2"
+version = "0.3.1"
 ```
 
 ### 2. ビルド＆検証コマンド（PowerShell）
@@ -61,7 +73,7 @@ $BLENDER = "C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe"
 & $BLENDER --command extension build --source-dir outline_sorter --output-dir dist --verbose
 
 # 生成された ZIP の検証（ファイル名はバージョンに合わせて変更）
-& $BLENDER --command extension validate dist\outline_sorter-0.2.1.zip
+& $BLENDER --command extension validate dist\outline_sorter-0.3.0.zip
 ```
 
 > `blender` に PATH が通っている場合は `& $BLENDER` の部分を `blender` に置き換えて実行できます。
